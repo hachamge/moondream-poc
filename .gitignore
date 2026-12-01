@@ -1,0 +1,9 @@
+# Project scratch / deprecated files
+other/
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
