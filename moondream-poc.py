@@ -37,6 +37,7 @@ STREAM_MAX_WIDTH = 760
 COMPOSER_MAX_WIDTH = 760
 COMPOSER_HEIGHT = 48
 MESSAGE_GAP = 22
+MAX_CONTEXT_MESSAGES = 6
 
 
 def _hex_to_rgb(hex_color: str) -> Tuple[int, int, int]:
@@ -153,6 +154,7 @@ class CanvasMessage:
         self.col_width = 500
         self._current_bg = ""
         self._last_layout_key: Optional[Tuple[int, int, int]] = None
+        self._last_card_geom: Optional[Tuple[int, int, int, int]] = None
 
         self.box_id: Optional[int] = None
         self.text_id: Optional[int] = None
@@ -224,7 +226,7 @@ class CanvasMessage:
             self.canvas.itemconfig(self.icon_id, image=self._get_icon(local_bg))
 
     def refresh_geometry(self, local_bg: Optional[str] = None) -> int:
-        """Update text, card size, and sign-off while skipping redundant static moves."""
+        """Update text, card size, and sign-off while skipping redundant spline redraws."""
         assert self.box_id is not None and self.text_id is not None
         display_text = self.text if self.text else " "
         layout_key = (self.x_left, self.y_top, self.col_width)
@@ -242,24 +244,28 @@ class CanvasMessage:
                 self.canvas.itemconfig(self.text_id, text=display_text)
 
             bbox = self.canvas.bbox(self.text_id) or (0, 0, 40, 24)
-            card_w = max(60, (bbox[2] - bbox[0]) + pad_x * 2)
-            card_h = (bbox[3] - bbox[1]) + pad_y * 2
-            card_x = self.x_left + self.col_width - card_w
+            card_w = int(max(60, (bbox[2] - bbox[0]) + pad_x * 2))
+            card_h = int((bbox[3] - bbox[1]) + pad_y * 2)
+            card_x = int(self.x_left + self.col_width - card_w)
 
-            self.canvas.coords(
-                self.box_id,
-                *_rounded_poly_points(
-                    card_x, self.y_top, card_x + card_w, self.y_top + card_h, 13
-                ),
-            )
-            self.canvas.coords(self.text_id, card_x + pad_x, self.y_top + pad_y)
-            self.height = int(card_h)
+            card_geom = (card_x, self.y_top, card_w, card_h)
+            if card_geom != self._last_card_geom:
+                self._last_card_geom = card_geom
+                self.canvas.coords(
+                    self.box_id,
+                    *_rounded_poly_points(
+                        card_x, self.y_top, card_x + card_w, self.y_top + card_h, 13
+                    ),
+                )
+                self.canvas.coords(self.text_id, card_x + pad_x, self.y_top + pad_y)
+
+            self.height = card_h
             return self.height
 
         # Assistant pure-white card with matched 32px emblem + sign-off
         icon_gap = 12
-        card_x = self.x_left + ICON_SIZE + icon_gap
-        card_w = max(240, self.col_width - ICON_SIZE - icon_gap)
+        card_x = int(self.x_left + ICON_SIZE + icon_gap)
+        card_w = int(max(240, self.col_width - ICON_SIZE - icon_gap))
         pad_x, pad_top, pad_bottom = 22, 16, 28
 
         if anchor_moved:
@@ -283,32 +289,36 @@ class CanvasMessage:
             self.module_slot.update_idletasks()
             slot_h = self.module_slot.winfo_reqheight() + 10
 
-        card_h = max(62, text_h + slot_h + pad_top + pad_bottom)
+        card_h = int(max(62, text_h + slot_h + pad_top + pad_bottom))
+        card_geom = (card_x, self.y_top, card_w, card_h)
 
-        self.canvas.coords(
-            self.box_id,
-            *_rounded_poly_points(
-                card_x, self.y_top, card_x + card_w, self.y_top + card_h, 14
-            ),
-        )
-
-        if self.signoff_id is not None:
+        # Only re-tessellate spline box and reposition sign-off when height/width changes
+        if card_geom != self._last_card_geom:
+            self._last_card_geom = card_geom
             self.canvas.coords(
-                self.signoff_id, card_x + card_w - 16, self.y_top + card_h - 9
+                self.box_id,
+                *_rounded_poly_points(
+                    card_x, self.y_top, card_x + card_w, self.y_top + card_h, 14
+                ),
             )
 
-        if self.slot_win_id is not None:
-            if slot_h > 0:
+            if self.signoff_id is not None:
                 self.canvas.coords(
-                    self.slot_win_id, card_x + pad_x, self.y_top + pad_top + text_h + 10
+                    self.signoff_id, card_x + card_w - 16, self.y_top + card_h - 9
                 )
-                self.canvas.itemconfig(
-                    self.slot_win_id, width=card_w - pad_x * 2, state="normal"
-                )
-            else:
-                self.canvas.itemconfig(self.slot_win_id, state="hidden")
 
-        self.height = int(card_h)
+            if self.slot_win_id is not None:
+                if slot_h > 0:
+                    self.canvas.coords(
+                        self.slot_win_id, card_x + pad_x, self.y_top + pad_top + text_h + 10
+                    )
+                    self.canvas.itemconfig(
+                        self.slot_win_id, width=card_w - pad_x * 2, state="normal"
+                    )
+                else:
+                    self.canvas.itemconfig(self.slot_win_id, state="hidden")
+
+        self.height = card_h
         return self.height
 
 
@@ -335,6 +345,8 @@ class LlamaChatPanel(tk.Frame):
         self._active_reply: Optional[CanvasMessage] = None
         self._is_busy = False
         self._has_placeholder = True
+        self._pointer_inside = False
+        self._last_composer_geom: Optional[Tuple[int, int, int]] = None
         self._events: "queue.Queue[Tuple[str, str]]" = queue.Queue()
         self._icon_cache: Dict[str, tk.PhotoImage] = {}
 
@@ -511,9 +523,12 @@ class LlamaChatPanel(tk.Frame):
     def _bind_events(self) -> None:
         self.viewport.bind("<Configure>", self._on_resize)
 
+        # Track whether pointer is inside this chat panel so scrolling elsewhere is ignored
+        self.bind("<Enter>", lambda _: setattr(self, "_pointer_inside", True))
+        self.bind("<Leave>", lambda _: setattr(self, "_pointer_inside", False))
         self.bind_all("<MouseWheel>", self._on_mousewheel)
-        self.bind_all("<Button-4>", lambda _: self._scroll_units(-2))
-        self.bind_all("<Button-5>", lambda _: self._scroll_units(2))
+        self.bind_all("<Button-4>", lambda _: self._pointer_inside and self._scroll_units(-2))
+        self.bind_all("<Button-5>", lambda _: self._pointer_inside and self._scroll_units(2))
 
         self.input_box.bind("<FocusIn>", self._on_focus_in)
         self.input_box.bind("<FocusOut>", self._on_focus_out)
@@ -566,6 +581,7 @@ class LlamaChatPanel(tk.Frame):
             )
         self.viewport.tag_lower("grad")
 
+        self._last_composer_geom = None
         self._reflow_messages()
         self._pin_composer()
 
@@ -591,23 +607,31 @@ class LlamaChatPanel(tk.Frame):
         if self._active_reply is None:
             return
 
-        self._active_reply.refresh_geometry()
-        w = max(320, self.viewport.winfo_width())
-        h = max(360, self.viewport.winfo_height())
-        bottom = self._active_reply.y_top + self._active_reply.height + MESSAGE_GAP
-        total_height = max(h, bottom + COMPOSER_HEIGHT + 44)
-        self.viewport.configure(scrollregion=(0, 0, w, total_height))
-        self._pin_composer(sync_icons=False)
-        self.viewport.yview_moveto(1.0)
+        prev_h = self._active_reply.height
+        new_h = self._active_reply.refresh_geometry()
+
+        # Only update scrollregion & scroll position when card height actually grows
+        if new_h != prev_h:
+            w = max(320, self.viewport.winfo_width())
+            h = max(360, self.viewport.winfo_height())
+            bottom = self._active_reply.y_top + new_h + MESSAGE_GAP
+            total_height = max(h, bottom + COMPOSER_HEIGHT + 44)
+            self.viewport.configure(scrollregion=(0, 0, w, total_height))
+            self.viewport.yview_moveto(1.0)
+            self._pin_composer(sync_icons=False)
 
     def _pin_composer(self, sync_icons: bool = True) -> None:
         """Keep gradient aligned to visible viewport and pin stadium-pill composer."""
         w = max(320, self.viewport.winfo_width())
         h = max(360, self.viewport.winfo_height())
-        comp_w = max(290, min(w - 36, COMPOSER_MAX_WIDTH))
-        top_y = self.viewport.canvasy(0)
-        comp_x = (w - comp_w) // 2
-        comp_y = top_y + h - COMPOSER_HEIGHT - 22
+        comp_w = int(max(290, min(w - 36, COMPOSER_MAX_WIDTH)))
+        top_y = int(self.viewport.canvasy(0))
+        comp_x = int((w - comp_w) // 2)
+        comp_y = int(top_y + h - COMPOSER_HEIGHT - 22)
+
+        geom = (comp_x, comp_y, comp_w)
+        if geom == self._last_composer_geom and not sync_icons:
+            return
 
         grad_items = self.viewport.find_withtag("grad")
         if grad_items:
@@ -626,24 +650,26 @@ class LlamaChatPanel(tk.Frame):
                     local_bg = self._gradient_at((msg.y_top + 18 - top_y) / h)
                     msg.sync_icon_bg(local_bg)
 
-        self.viewport.coords(
-            self.composer_bg_id,
-            *_stadium_poly_points(
-                comp_x, comp_y, comp_x + comp_w, comp_y + COMPOSER_HEIGHT
-            ),
-        )
-        inset_x = COMPOSER_HEIGHT // 2 - 4
-        self.viewport.coords(self.composer_win, comp_x + inset_x, comp_y + 7)
-        self.viewport.itemconfig(
-            self.composer_win,
-            width=comp_w - (inset_x * 2) + 8,
-            height=COMPOSER_HEIGHT - 14,
-        )
-        self.viewport.tag_raise(self.composer_bg_id)
-        self.viewport.tag_raise(self.composer_win)
+        if geom != self._last_composer_geom:
+            self._last_composer_geom = geom
+            self.viewport.coords(
+                self.composer_bg_id,
+                *_stadium_poly_points(
+                    comp_x, comp_y, comp_x + comp_w, comp_y + COMPOSER_HEIGHT
+                ),
+            )
+            inset_x = COMPOSER_HEIGHT // 2 - 4
+            self.viewport.coords(self.composer_win, comp_x + inset_x, comp_y + 7)
+            self.viewport.itemconfig(
+                self.composer_win,
+                width=comp_w - (inset_x * 2) + 8,
+                height=COMPOSER_HEIGHT - 14,
+            )
+            self.viewport.tag_raise(self.composer_bg_id)
+            self.viewport.tag_raise(self.composer_win)
 
     def _on_mousewheel(self, event: tk.Event) -> None:
-        if not event.delta:
+        if not self._pointer_inside or not event.delta:
             return
         if platform.system() == "Darwin":
             units = -int(event.delta)
@@ -683,9 +709,16 @@ class LlamaChatPanel(tk.Frame):
                 msg.module_slot.destroy()
         self._messages.clear()
         self._active_reply = None
+        self._last_composer_geom = None
         self.viewport.yview_moveto(0.0)
         self._reflow_messages()
         self._pin_composer()
+
+    def _build_sliding_context(self) -> List[Dict[str, str]]:
+        """Keep full UI history intact while sending only the system prompt + recent turns."""
+        sys_msgs = [m for m in self.history if m["role"] == "system"]
+        recent_msgs = [m for m in self.history if m["role"] != "system"][-MAX_CONTEXT_MESSAGES:]
+        return sys_msgs + recent_msgs
 
     def _submit(self) -> None:
         if self._has_placeholder or self._is_busy:
@@ -704,7 +737,7 @@ class LlamaChatPanel(tk.Frame):
 
         threading.Thread(
             target=self._stream_worker,
-            args=(list(self.history),),
+            args=(self._build_sliding_context(),),
             daemon=True,
         ).start()
 

@@ -3,6 +3,7 @@
 import importlib.util
 from pathlib import Path
 import queue
+import time
 import tkinter as tk
 from typing import Callable, Optional
 
@@ -24,10 +25,14 @@ LlamaChatPanel = _chat_mod.LlamaChatPanel
 _rounded_poly_points = _chat_mod._rounded_poly_points
 _stadium_poly_points = _chat_mod._stadium_poly_points
 
-# Default to local webcam (0), or swap in your RTSP URL later
-#CAMERA_SOURCE = "rtsp://admin:123456@192.168.12.115:554/Streaming/Channels/101"
+# Use sub-stream 102 for low-latency live preview + motion (keep 101 for high-res event capture)
+#CAMERA_SOURCE = "rtsp://admin:123456@192.168.1.8:554/Streaming/Channels/102"
+#CAMERA_SOURCE = "rtsp://admin:123456@192.168.1.8:554/Streaming/Channels/101"
 CAMERA_SOURCE = 0
 
+IDLE_POLL_MS = 42       # ~24 FPS when watching
+BUSY_POLL_MS = 100      # ~10 FPS while typing or streaming Llama tokens
+TYPING_HOLD_SEC = 0.6   # Hold lower UI paint rate briefly after last keystroke
 
 
 def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
@@ -147,35 +152,40 @@ class CanvasPillButton(tk.Canvas):
 
 
 class VideoStagePanel(tk.Frame):
-    """Decoupled right-hand video stage styled to match LlamaChatPanel."""
+    """Decoupled right-hand video stage with adaptive frame pacing & zero duplicate work."""
 
     def __init__(
         self,
         master: tk.Misc,
         camera_source=CAMERA_SOURCE,
         stream_title: str = "Camera 1 / 实时画面",
+        is_chat_active: Optional[Callable[[], bool]] = None,
         **kwargs,
     ) -> None:
         super().__init__(master, bg=PALETTE["bg_top"], **kwargs)
         self.camera_source = camera_source
         self.stream_title = stream_title
+        self._is_chat_active = is_chat_active
 
-        self.frames: "queue.Queue" = queue.Queue(maxsize=1)
+        # Keep queue=None so CameraStreamer uses its lock-free latest-frame slot directly
         self.messages: "queue.Queue" = queue.Queue()
         self.last_error: Optional[str] = None
         self._current_photo: Optional[ImageTk.PhotoImage] = None
         self._is_streaming = False
         self._pulse_phase = 0
+        self._last_rendered_fid = 0
+        self._stage_box = (20.0, 8.0, 420.0, 420.0)
+        self._ema_render_ms = 0.0
 
         self.camera = CameraStreamer(
             self.camera_source,
-            self.frames,
+            None,
             self.messages,
         )
 
         self._build_layout()
         self._bind_events()
-        self.after(30, self._poll_frames)
+        self.after(IDLE_POLL_MS, self._poll_frames)
         self.after(100, self._poll_messages)
 
     def _build_layout(self) -> None:
@@ -202,6 +212,15 @@ class VideoStagePanel(tk.Frame):
             fg=PALETTE["text_primary"],
             bg=PALETTE["bg_top"],
         ).pack(side="left")
+
+        self.telemetry_lbl = tk.Label(
+            header,
+            text="",
+            font=PALETTE["font_meta"],
+            fg=PALETTE["text_muted"],
+            bg=PALETTE["bg_top"],
+        )
+        self.telemetry_lbl.pack(side="left", padx=(12, 0))
 
         self.disconnect_btn = CanvasPillButton(
             header,
@@ -259,14 +278,12 @@ class VideoStagePanel(tk.Frame):
     def _bind_events(self) -> None:
         self.stage.bind("<Configure>", self._on_resize)
 
-    def _compute_stage_box(self) -> tuple[float, float, float, float]:
-        """Full-stage bounding box filling the right pane cleanly."""
+    def _layout_stage_items(self) -> None:
         w = max(240, self.stage.winfo_width())
         h = max(240, self.stage.winfo_height())
-        return (20.0, 8.0, float(w - 20), float(h - 22))
+        x0, y0, x1, y1 = 20.0, 8.0, float(w - 20), float(h - 22)
+        self._stage_box = (x0, y0, x1, y1)
 
-    def _layout_stage_items(self) -> None:
-        x0, y0, x1, y1 = self._compute_stage_box()
         self.stage.coords(
             self.frame_bg_id,
             *_rounded_poly_points(x0, y0, x1, y1, 16),
@@ -279,7 +296,6 @@ class VideoStagePanel(tk.Frame):
         w = max(240, self.stage.winfo_width())
         h = max(240, self.stage.winfo_height())
 
-        # Smooth vertical gradient matching LlamaChatPanel's exact top-to-bottom blend
         self.stage.delete("stage_bg")
         steps = 64
         for i in range(steps):
@@ -299,7 +315,8 @@ class VideoStagePanel(tk.Frame):
             return
 
         self.last_error = None
-        self._clear_frame_queue()
+        self._last_rendered_fid = 0
+        self._ema_render_ms = 0.0
         self.connect_btn.set_state("disabled")
         self.disconnect_btn.set_state("normal")
         self._show_status("Connecting / 正在连接...")
@@ -317,54 +334,69 @@ class VideoStagePanel(tk.Frame):
 
     def _show_status(self, message: str) -> None:
         self._current_photo = None
+        self.telemetry_lbl.config(text="")
         self.stage.itemconfig(self.video_img_id, image="")
         self.stage.itemconfig(self.status_text_id, text=message, state="normal")
 
-    def _render_bgr_frame(self, frame) -> None:
-        """Edge-to-edge center-crop (cover fit) filling 100% of the dark stage."""
-        x0, y0, x1, y1 = self._compute_stage_box()
+    def _render_bgr_frame(self, frame, capture_ts: float) -> None:
+        """Fast cover-fit crop + resize before BGR->RGB conversion."""
+        t_start = time.monotonic()
+        x0, y0, x1, y1 = self._stage_box
         target_w = max(1, int((x1 - x0) - 8))
         target_h = max(1, int((y1 - y0) - 8))
 
         frame_h, frame_w = frame.shape[:2]
 
-        # Cover scale: fill both target_w and target_h completely, then center-crop overflow
-        scale = max(target_w / float(frame_w), target_h / float(frame_h))
-        scaled_w = max(target_w, int(round(frame_w * scale)))
-        scaled_h = max(target_h, int(round(frame_h * scale)))
+        # Crop source aspect ratio BEFORE resizing so cv2.resize processes fewer pixels
+        target_aspect = target_w / float(target_h)
+        src_aspect = frame_w / float(frame_h)
 
-        resized = cv2.resize(frame, (scaled_w, scaled_h), interpolation=cv2.INTER_AREA)
+        if src_aspect > target_aspect:
+            crop_h = frame_h
+            crop_w = max(1, int(round(frame_h * target_aspect)))
+            offset_x = (frame_w - crop_w) // 2
+            cropped = frame[:, offset_x : offset_x + crop_w]
+        else:
+            crop_w = frame_w
+            crop_h = max(1, int(round(frame_w / target_aspect)))
+            offset_y = (frame_h - crop_h) // 2
+            cropped = frame[offset_y : offset_y + crop_h, :]
 
-        crop_x = max(0, (scaled_w - target_w) // 2)
-        crop_y = max(0, (scaled_h - target_h) // 2)
-        cropped = resized[crop_y : crop_y + target_h, crop_x : crop_x + target_w]
-
-        rgb = cv2.cvtColor(cropped, cv2.COLOR_BGR2RGB)
+        # INTER_LINEAR is ~5x faster than INTER_AREA on live streams
+        resized = cv2.resize(cropped, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+        rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
         self._current_photo = ImageTk.PhotoImage(Image.fromarray(rgb))
 
         self.stage.itemconfig(self.status_text_id, state="hidden")
         self.stage.itemconfig(self.video_img_id, image=self._current_photo)
         self._is_streaming = True
 
+        now = time.monotonic()
+        total_ms = (now - capture_ts) * 1000.0
+        self._ema_render_ms = (
+            total_ms if self._ema_render_ms == 0.0 else (self._ema_render_ms * 0.8 + total_ms * 0.2)
+        )
+        if self._pulse_phase % 8 == 0:
+            self.telemetry_lbl.config(
+                text=f"{frame_w}×{frame_h} · {self._ema_render_ms:.1f} ms"
+            )
+
     def _poll_frames(self) -> None:
-        """Drain latest frame from CameraStreamer queue at ~33 FPS."""
+        """Poll latest unseen frame with adaptive pacing based on chat activity."""
         if not self.winfo_exists():
             return
 
-        latest_frame = None
-        try:
-            while True:
-                latest_frame = self.frames.get_nowait()
-        except queue.Empty:
-            pass
-
-        if latest_frame is not None:
-            self._render_bgr_frame(latest_frame)
+        fid, frame_ts, latest_frame = self.camera.get_latest()
+        if latest_frame is not None and fid != self._last_rendered_fid:
+            self._last_rendered_fid = fid
+            self._render_bgr_frame(latest_frame, frame_ts)
             self._pulse_phase = (self._pulse_phase + 1) % 24
             dot_color = PALETTE["brand_orange"] if self._pulse_phase < 14 else "#FDBA74"
             self.dot_canvas.itemconfig(self.dot_id, fill=dot_color)
 
-        self.after(30, self._poll_frames)
+        chat_busy = self._is_chat_active() if self._is_chat_active is not None else False
+        next_delay = BUSY_POLL_MS if chat_busy else IDLE_POLL_MS
+        self.after(next_delay, self._poll_frames)
 
     def _poll_messages(self) -> None:
         """Handle CameraStreamer status/error messages."""
@@ -394,13 +426,6 @@ class VideoStagePanel(tk.Frame):
 
         self.after(100, self._poll_messages)
 
-    def _clear_frame_queue(self) -> None:
-        while True:
-            try:
-                self.frames.get_nowait()
-            except queue.Empty:
-                break
-
 
 class UnifiedWorkspaceApp(tk.Tk):
     """Top-level window hosting the decoupled Chat Sidebar + Main Video Stage."""
@@ -411,6 +436,7 @@ class UnifiedWorkspaceApp(tk.Tk):
         self.geometry("1280x740")
         self.minsize(780, 520)
         self.configure(bg=PALETTE["divider"])
+        self._last_typing_ts = 0.0
 
         self.splitter = tk.PanedWindow(
             self,
@@ -423,16 +449,29 @@ class UnifiedWorkspaceApp(tk.Tk):
         )
         self.splitter.pack(fill="both", expand=True)
 
-        # Left Side: Unmodified LlamaChatPanel from moondream-poc.py
+        # Left Side: LlamaChatPanel from moondream-poc.py
         self.chat_panel = LlamaChatPanel(self.splitter)
+        self.chat_panel.input_box.bind("<KeyPress>", self._on_chat_keypress, add="+")
 
-        # Right Side: Live CameraStreamer Stage
-        self.video_panel = VideoStagePanel(self.splitter, camera_source=CAMERA_SOURCE)
+        # Right Side: Live CameraStreamer Stage with adaptive FPS pacing
+        self.video_panel = VideoStagePanel(
+            self.splitter,
+            camera_source=CAMERA_SOURCE,
+            is_chat_active=self._is_chat_active,
+        )
 
         self.splitter.add(self.chat_panel, minsize=340, width=440)
         self.splitter.add(self.video_panel, minsize=400)
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _on_chat_keypress(self, _event: tk.Event) -> None:
+        self._last_typing_ts = time.monotonic()
+
+    def _is_chat_active(self) -> bool:
+        return self.chat_panel._is_busy or (
+            (time.monotonic() - self._last_typing_ts) < TYPING_HOLD_SEC
+        )
 
     def _on_close(self) -> None:
         self.video_panel.stop_camera()
