@@ -2,7 +2,6 @@ import time
 from typing import List, Tuple
 import cv2
 
-
 class MotionDetector:
     """Self-contained frame-differencing motion detector with event boundary hooks."""
 
