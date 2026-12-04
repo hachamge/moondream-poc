@@ -4,6 +4,9 @@ import threading
 import time
 import cv2
 
+'''
+darkdetect==0.8.0 / numpy==1.26.4 / opencv-python==4.5.5.64 / packaging==26.3 / pillow==12.3.0
+'''
 class CameraStreamer:
     def __init__(self, camera_source, frames, messages, on_frame=None):
         self.camera_source = camera_source

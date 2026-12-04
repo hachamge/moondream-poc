@@ -2,6 +2,8 @@
 import importlib.util
 from pathlib import Path
 import queue
+import subprocess
+import sys
 import time
 import tkinter as tk
 from typing import Callable, Optional
@@ -40,6 +42,23 @@ CAMERA_SOURCE = "rtsp://admin:123456@192.168.1.8:554/Streaming/Channels/101"
 IDLE_POLL_MS = 42       # ~24 FPS when watching
 BUSY_POLL_MS = 100      # ~10 FPS while typing or streaming Llama tokens
 TYPING_HOLD_SEC = 0.6   # Hold lower UI paint rate briefly after last keystroke
+
+
+def _resolve_motion_poc_path() -> Optional[Path]:
+    """Locate MotionWorker-poc / motion-poc script regardless of minor folder/file rename."""
+    root = Path(__file__).resolve().parent
+    candidates = [
+        root / "MotionWorker-poc" / "MotionWorker-poc.py",
+        root / "MotionWorker-poc" / "motion-poc.py",
+        root / "MotionWorkstation-poc" / "MotionWorker-poc.py",
+        root / "MotionWorkstation-poc" / "motion-poc.py",
+        root / "MotionWorker-poc.py",
+        root / "motion-poc.py",
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
@@ -466,6 +485,7 @@ class UnifiedWorkspaceApp(tk.Tk):
         self.configure(bg=PALETTE["divider"])
         self._last_typing_ts = 0.0
         self._console_popup: Optional[SnapshotConsolePopup] = None
+        self._motion_proc: Optional[subprocess.Popen] = None
 
         self.splitter = tk.PanedWindow(
             self,
@@ -515,10 +535,14 @@ class UnifiedWorkspaceApp(tk.Tk):
                 self,
                 on_action=self._on_console_action,
             )
-            # Position neatly near the top-left of the main workspace window
             px = self.winfo_rootx() + 24
             py = self.winfo_rooty() + 44
             self._console_popup.geometry(f"+{px}+{py}")
+
+        # Sync Motion Detection tile state if MotionWorker-poc is already running
+        motion_running = self._motion_proc is not None and self._motion_proc.poll() is None
+        if "motion" in self._console_popup.console.tiles:
+            self._console_popup.console.tiles["motion"].set_active(motion_running)
 
         # Ensure the shared CameraStreamer is running so live video appears immediately
         if not self.video_panel.camera.is_alive():
@@ -535,6 +559,37 @@ class UnifiedWorkspaceApp(tk.Tk):
 
     def _on_console_action(self, action: str, state: bool) -> None:
         print(f"[SnapshotPopup] {action} -> {state}")
+        if action == "motion":
+            self._toggle_motion_worker(state)
+
+    def _toggle_motion_worker(self, enable: bool) -> None:
+        """Launch or stop MotionWorker-poc in its own isolated process."""
+        if enable:
+            if self._motion_proc is not None and self._motion_proc.poll() is None:
+                return
+            script_path = _resolve_motion_poc_path()
+            if script_path is None:
+                if self._console_popup is not None and self._console_popup.winfo_exists():
+                    self._console_popup.console.show_toast("MOTION POC NOT FOUND")
+                    self._console_popup.console.tiles["motion"].set_active(False)
+                print("[Workspace] Could not find MotionWorker-poc / motion-poc script.")
+                return
+            self._motion_proc = subprocess.Popen(
+                [sys.executable, str(script_path)],
+                cwd=str(script_path.parent),
+            )
+            print(f"[Workspace] Launched {script_path.name} (PID {self._motion_proc.pid})")
+        else:
+            self._stop_motion_worker()
+
+    def _stop_motion_worker(self) -> None:
+        if self._motion_proc is not None and self._motion_proc.poll() is None:
+            self._motion_proc.terminate()
+            try:
+                self._motion_proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                self._motion_proc.kill()
+        self._motion_proc = None
 
     def _on_chat_keypress(self, _event: tk.Event) -> None:
         self._last_typing_ts = time.monotonic()
@@ -545,6 +600,7 @@ class UnifiedWorkspaceApp(tk.Tk):
         )
 
     def _on_close(self) -> None:
+        self._stop_motion_worker()
         if self._console_popup is not None and self._console_popup.winfo_exists():
             self._console_popup.destroy()
         self.video_panel.stop_camera()

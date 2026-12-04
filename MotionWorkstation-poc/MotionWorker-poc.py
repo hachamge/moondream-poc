@@ -3,6 +3,8 @@
 from datetime import datetime, timezone
 import platform
 import queue
+from pathlib import Path
+import sys
 import tkinter as tk
 from typing import Dict, List, Optional
 import uuid
@@ -10,12 +12,16 @@ import uuid
 import cv2
 from PIL import Image, ImageTk
 
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
 from opencv.CameraStreamer import CameraStreamer
 from opencv.MotionDetector import MotionDetector
 
 # Swap between webcam (0) or your RTSP sub-stream
-CAMERA_SOURCE = 0
-#CAMERA_SOURCE = "rtsp://admin:123456@192.168.1.8:554/Streaming/Channels/102"
+#CAMERA_SOURCE = 0
+CAMERA_SOURCE = "rtsp://admin:123456@192.168.1.8:554/Streaming/Channels/102"
 
 CARD_BORDER = "#D0D7DE"
 TOOLBAR_BG = "#F3F4F6"
