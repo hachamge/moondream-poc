@@ -1,5 +1,4 @@
-"""Unified split-workspace combining LlamaChatPanel + Live CameraStreamer Stage."""
-
+"""Unified split-workspace combining LlamaChatPanel + Live CameraStreamer Stage + Snapshot Console Pop-up."""
 import importlib.util
 from pathlib import Path
 import queue
@@ -20,15 +19,23 @@ _chat_mod = importlib.util.module_from_spec(_spec)  # type: ignore
 assert _spec is not None and _spec.loader is not None
 _spec.loader.exec_module(_chat_mod)
 
+# Load SnapshotWorkstation-poc/snapshot-poc.py cleanly for CameraControlConsole
+_snap_path = Path(__file__).resolve().parent / "SnapshotWorkstation-poc" / "snapshot-poc.py"
+_snap_spec = importlib.util.spec_from_file_location("snapshot_poc", _snap_path)
+_snap_mod = importlib.util.module_from_spec(_snap_spec)  # type: ignore
+assert _snap_spec is not None and _snap_spec.loader is not None
+_snap_spec.loader.exec_module(_snap_mod)
+
 PALETTE = _chat_mod.PALETTE
 LlamaChatPanel = _chat_mod.LlamaChatPanel
 _rounded_poly_points = _chat_mod._rounded_poly_points
 _stadium_poly_points = _chat_mod._stadium_poly_points
+CameraControlConsole = _snap_mod.CameraControlConsole
 
 # Use sub-stream 102 for low-latency live preview + motion (keep 101 for high-res event capture)
 #CAMERA_SOURCE = "rtsp://admin:123456@192.168.1.8:554/Streaming/Channels/102"
-#CAMERA_SOURCE = "rtsp://admin:123456@192.168.1.8:554/Streaming/Channels/101"
-CAMERA_SOURCE = 0
+CAMERA_SOURCE = "rtsp://admin:123456@192.168.1.8:554/Streaming/Channels/101"
+#CAMERA_SOURCE = 0
 
 IDLE_POLL_MS = 42       # ~24 FPS when watching
 BUSY_POLL_MS = 100      # ~10 FPS while typing or streaming Llama tokens
@@ -160,14 +167,15 @@ class VideoStagePanel(tk.Frame):
         camera_source=CAMERA_SOURCE,
         stream_title: str = "Camera 1 / 实时画面",
         is_chat_active: Optional[Callable[[], bool]] = None,
+        on_frame_rendered: Optional[Callable[[object], None]] = None,
         **kwargs,
     ) -> None:
         super().__init__(master, bg=PALETTE["bg_top"], **kwargs)
         self.camera_source = camera_source
         self.stream_title = stream_title
         self._is_chat_active = is_chat_active
+        self._on_frame_rendered = on_frame_rendered
 
-        # Keep queue=None so CameraStreamer uses its lock-free latest-frame slot directly
         self.messages: "queue.Queue" = queue.Queue()
         self.last_error: Optional[str] = None
         self._current_photo: Optional[ImageTk.PhotoImage] = None
@@ -192,7 +200,6 @@ class VideoStagePanel(tk.Frame):
         self.rowconfigure(1, weight=1)
         self.columnconfigure(0, weight=1)
 
-        # --- Matching Top Header with balanced vertical breathing room ---
         header = tk.Frame(self, bg=PALETTE["bg_top"], height=64, padx=22, pady=12)
         header.grid(row=0, column=0, sticky="ew")
         header.pack_propagate(False)
@@ -252,7 +259,6 @@ class VideoStagePanel(tk.Frame):
         )
         self.connect_btn.pack(side="right", padx=(0, 10))
 
-        # --- Main Video Viewport Canvas ---
         self.stage = tk.Canvas(
             self, bg=PALETTE["bg_top"], highlightthickness=0, bd=0
         )
@@ -340,14 +346,12 @@ class VideoStagePanel(tk.Frame):
 
     def _render_bgr_frame(self, frame, capture_ts: float) -> None:
         """Fast cover-fit crop + resize before BGR->RGB conversion."""
-        t_start = time.monotonic()
         x0, y0, x1, y1 = self._stage_box
         target_w = max(1, int((x1 - x0) - 8))
         target_h = max(1, int((y1 - y0) - 8))
 
         frame_h, frame_w = frame.shape[:2]
 
-        # Crop source aspect ratio BEFORE resizing so cv2.resize processes fewer pixels
         target_aspect = target_w / float(target_h)
         src_aspect = frame_w / float(frame_h)
 
@@ -362,7 +366,6 @@ class VideoStagePanel(tk.Frame):
             offset_y = (frame_h - crop_h) // 2
             cropped = frame[offset_y : offset_y + crop_h, :]
 
-        # INTER_LINEAR is ~5x faster than INTER_AREA on live streams
         resized = cv2.resize(cropped, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
         rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
         self._current_photo = ImageTk.PhotoImage(Image.fromarray(rgb))
@@ -390,6 +393,8 @@ class VideoStagePanel(tk.Frame):
         if latest_frame is not None and fid != self._last_rendered_fid:
             self._last_rendered_fid = fid
             self._render_bgr_frame(latest_frame, frame_ts)
+            if self._on_frame_rendered is not None:
+                self._on_frame_rendered(latest_frame)
             self._pulse_phase = (self._pulse_phase + 1) % 24
             dot_color = PALETTE["brand_orange"] if self._pulse_phase < 14 else "#FDBA74"
             self.dot_canvas.itemconfig(self.dot_id, fill=dot_color)
@@ -427,8 +432,31 @@ class VideoStagePanel(tk.Frame):
         self.after(100, self._poll_messages)
 
 
+class SnapshotConsolePopup(tk.Toplevel):
+    """Non-intrusive floating pop-up window hosting CameraControlConsole."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        on_action: Optional[Callable[[str, bool], None]] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.title("Camera / 摄像头 — Snapshot Console")
+        self.geometry("432x720")
+        self.minsize(400, 660)
+        self.configure(bg="#09090B")
+
+        self.console = CameraControlConsole(
+            self,
+            title="Camera 1 / 摄像头",
+            on_action=on_action,
+        )
+        self.console.pack(fill="both", expand=True, padx=14, pady=14)
+        self.update_idletasks()
+
+
 class UnifiedWorkspaceApp(tk.Tk):
-    """Top-level window hosting the decoupled Chat Sidebar + Main Video Stage."""
+    """Top-level window hosting LlamaChatPanel + Main Video Stage + Pop-Up Snapshot Console."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -437,6 +465,7 @@ class UnifiedWorkspaceApp(tk.Tk):
         self.minsize(780, 520)
         self.configure(bg=PALETTE["divider"])
         self._last_typing_ts = 0.0
+        self._console_popup: Optional[SnapshotConsolePopup] = None
 
         self.splitter = tk.PanedWindow(
             self,
@@ -449,21 +478,63 @@ class UnifiedWorkspaceApp(tk.Tk):
         )
         self.splitter.pack(fill="both", expand=True)
 
-        # Left Side: LlamaChatPanel from moondream-poc.py
+        # Left Pane: LlamaChatPanel from moondream-poc.py
         self.chat_panel = LlamaChatPanel(self.splitter)
         self.chat_panel.input_box.bind("<KeyPress>", self._on_chat_keypress, add="+")
+        self._bind_popup_trigger()
 
-        # Right Side: Live CameraStreamer Stage with adaptive FPS pacing
+        # Right Pane: Live CameraStreamer Stage with adaptive FPS pacing
         self.video_panel = VideoStagePanel(
             self.splitter,
             camera_source=CAMERA_SOURCE,
             is_chat_active=self._is_chat_active,
+            on_frame_rendered=self._forward_frame_to_popup,
         )
 
         self.splitter.add(self.chat_panel, minsize=340, width=440)
         self.splitter.add(self.video_panel, minsize=400)
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _bind_popup_trigger(self) -> None:
+        """Bind the top-left '‹' arrow next to the Base44 orange icon to open the pop-up."""
+        header = self.chat_panel.grid_slaves(row=0, column=0)[0]
+        children = header.winfo_children()
+        if children:
+            arrow_lbl = children[0]
+            arrow_lbl.configure(cursor="arrow")
+            arrow_lbl.bind("<Button-1>", lambda _e: self.open_snapshot_popup())
+
+    def open_snapshot_popup(self) -> None:
+        """Open (or lift if already open) the standalone CameraControlConsole pop-up."""
+        if self._console_popup is not None and self._console_popup.winfo_exists():
+            self._console_popup.lift()
+            self._console_popup.focus_set()
+        else:
+            self._console_popup = SnapshotConsolePopup(
+                self,
+                on_action=self._on_console_action,
+            )
+            # Position neatly near the top-left of the main workspace window
+            px = self.winfo_rootx() + 24
+            py = self.winfo_rooty() + 44
+            self._console_popup.geometry(f"+{px}+{py}")
+
+        # Ensure the shared CameraStreamer is running so live video appears immediately
+        if not self.video_panel.camera.is_alive():
+            self.video_panel.connect()
+        else:
+            _fid, _ts, frame = self.video_panel.camera.get_latest()
+            if frame is not None:
+                self._console_popup.console.update_frame(frame)
+
+    def _forward_frame_to_popup(self, bgr_frame) -> None:
+        """Mirror live camera frames into the pop-up console only while it is open."""
+        if self._console_popup is not None and self._console_popup.winfo_exists():
+            self._console_popup.console.update_frame(bgr_frame)
+
+    def _on_console_action(self, action: str, state: bool) -> None:
+        print(f"[SnapshotPopup] {action} -> {state}")
 
     def _on_chat_keypress(self, _event: tk.Event) -> None:
         self._last_typing_ts = time.monotonic()
@@ -474,6 +545,8 @@ class UnifiedWorkspaceApp(tk.Tk):
         )
 
     def _on_close(self) -> None:
+        if self._console_popup is not None and self._console_popup.winfo_exists():
+            self._console_popup.destroy()
         self.video_panel.stop_camera()
         self.destroy()
 
