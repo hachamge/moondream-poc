@@ -1,4 +1,4 @@
-"""Standalone Tkinter test harness combining CameraStreamer + MotionDetector."""
+"""Standalone Tkinter test harness combining CameraStreamer + MotionDetector + Video Clips."""
 
 from datetime import datetime, timezone
 import platform
@@ -6,7 +6,7 @@ import queue
 from pathlib import Path
 import sys
 import tkinter as tk
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 import uuid
 
 import cv2
@@ -18,10 +18,12 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from opencv.CameraStreamer import CameraStreamer
 from opencv.MotionDetector import MotionDetector
+from Record_Bitrate import EventVideoPopup, MotionClipRecorder
 
 # Swap between webcam (0) or your RTSP sub-stream
-#CAMERA_SOURCE = 0
+# CAMERA_SOURCE = 0
 CAMERA_SOURCE = "rtsp://admin:123456@192.168.1.8:554/Streaming/Channels/102"
+RECORDINGS_DIR = Path(__file__).resolve().parent / "recordings"
 
 CARD_BORDER = "#D0D7DE"
 TOOLBAR_BG = "#F3F4F6"
@@ -44,11 +46,17 @@ def utc_clock_now() -> str:
 
 
 class TableEventDetector(MotionDetector):
-    """Thin subclass pushing short-UUID start/end boundaries into a UI queue."""
+    """Thin subclass recording clips and pushing short-UUID start/end boundaries into a UI queue."""
 
-    def __init__(self, event_queue: "queue.Queue[dict]", **kwargs) -> None:
+    def __init__(
+        self,
+        event_queue: "queue.Queue[dict]",
+        recorder: MotionClipRecorder,
+        **kwargs,
+    ) -> None:
         super().__init__(**kwargs)
         self.event_queue = event_queue
+        self.recorder = recorder
         self._active_start_mono: Dict[int, float] = {}
         self._event_uuids: Dict[int, str] = {}
 
@@ -56,6 +64,7 @@ class TableEventDetector(MotionDetector):
         short_id = uuid.uuid4().hex[:8]
         self._active_start_mono[event_id] = timestamp
         self._event_uuids[event_id] = short_id
+        self.recorder.start_clip(short_id, frame)
         self.event_queue.put(
             {
                 "kind": "start",
@@ -67,6 +76,7 @@ class TableEventDetector(MotionDetector):
     def on_motion_end(self, event_id: int, timestamp: float) -> None:
         start_mono = self._active_start_mono.pop(event_id, timestamp)
         short_id = self._event_uuids.pop(event_id, uuid.uuid4().hex[:8])
+        self.recorder.stop_clip(short_id)
         duration = max(0.0, timestamp - start_mono)
         self.event_queue.put(
             {
@@ -103,7 +113,7 @@ class RoundedCardContainer(tk.Canvas):
 
         tk.Label(
             self.toolbar,
-            text="相机 / IP Camera (Channel 101)",
+            text="相机 / IP Camera (Channel 102)",
             font=(MONO_FONT, 15, "bold"),
             bg=TOOLBAR_BG,
             fg=TEXT_SOLID_BLACK,
@@ -173,8 +183,13 @@ class HairlineTable(tk.Frame):
     )
     COL_WEIGHTS = (2, 2, 2, 2, 2)
 
-    def __init__(self, parent: tk.Widget) -> None:
+    def __init__(
+        self,
+        parent: tk.Widget,
+        on_row_click: Optional[Callable[[str], None]] = None,
+    ) -> None:
         super().__init__(parent, bg=SURFACE_BG)
+        self.on_row_click = on_row_click
         self._rows: Dict[str, List[tk.Label]] = {}
         self._row_cells: Dict[str, List[tk.Frame]] = {}
 
@@ -211,7 +226,7 @@ class HairlineTable(tk.Frame):
             left_pad = 1 if col_idx == 0 else 0
             right_pad = 1 if col_idx < last_col else 0
 
-            cell = tk.Frame(self.grid_box, bg=SURFACE_BG, cursor="hand2")
+            cell = tk.Frame(self.grid_box, bg=SURFACE_BG)
             cell.grid(
                 row=0,
                 column=col_idx,
@@ -230,7 +245,7 @@ class HairlineTable(tk.Frame):
             )
             lbl.pack(fill="both", expand=True)
 
-    def _bind_row_hover(self, short_id: str) -> None:
+    def _bind_row_interactions(self, short_id: str) -> None:
         cells = self._row_cells.get(short_id, [])
         labels = self._rows.get(short_id, [])
 
@@ -244,9 +259,14 @@ class HairlineTable(tk.Frame):
                 c.configure(bg=SURFACE_BG)
                 l.configure(bg=SURFACE_BG)
 
+        def on_click(_e) -> None:
+            if self.on_row_click:
+                self.on_row_click(short_id)
+
         for widget in (*cells, *labels):
             widget.bind("<Enter>", on_enter)
             widget.bind("<Leave>", on_leave)
+            widget.bind("<Button-1>", on_click)
 
     def add_event(self, short_id: str, start_str: str) -> None:
         row_idx = len(self._rows) + 1
@@ -259,7 +279,7 @@ class HairlineTable(tk.Frame):
             left_pad = 1 if col_idx == 0 else 0
             right_pad = 1 if col_idx < last_col else 0
 
-            cell = tk.Frame(self.grid_box, bg=SURFACE_BG)
+            cell = tk.Frame(self.grid_box, bg=SURFACE_BG, cursor="hand2")
             cell.grid(
                 row=row_idx,
                 column=col_idx,
@@ -294,7 +314,7 @@ class HairlineTable(tk.Frame):
 
         self._row_cells[short_id] = cells
         self._rows[short_id] = labels
-        self._bind_row_hover(short_id)
+        self._bind_row_interactions(short_id)
         self.update_idletasks()
         self.canvas.yview_moveto(1.0)
 
@@ -308,7 +328,7 @@ class HairlineTable(tk.Frame):
 
 
 class MotionSandboxApp(tk.Tk):
-    """Standalone window pairing live camera feed with a framed GitHub-style event card."""
+    """Standalone window pairing live camera feed with clickable recorded motion events."""
 
     def __init__(self, camera_source=CAMERA_SOURCE) -> None:
         super().__init__()
@@ -320,9 +340,15 @@ class MotionSandboxApp(tk.Tk):
         self.cam_messages: "queue.Queue" = queue.Queue()
         self.motion_events: "queue.Queue[dict]" = queue.Queue()
 
+        self.recorder = MotionClipRecorder(
+            output_dir=RECORDINGS_DIR,
+            fps=25.0,
+            pre_roll_sec=1.5,
+        )
         self.detector = TableEventDetector(
             self.motion_events,
-            min_area=600,
+            recorder=self.recorder,
+            min_area=250,
             diff_thresh=25,
             cooldown_sec=1.5,
         )
@@ -330,17 +356,22 @@ class MotionSandboxApp(tk.Tk):
             camera_source,
             None,
             self.cam_messages,
-            on_frame=lambda _fid, ts, frame: self.detector.update(frame, ts),
+            on_frame=self._on_camera_frame,
         )
 
         self._last_fid = 0
         self._photo: Optional[ImageTk.PhotoImage] = None
+        self._active_popup: Optional[EventVideoPopup] = None
 
         self._build_ui()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
         self.camera.start()
         self.after(40, self._tick)
+
+    def _on_camera_frame(self, _fid: int, ts: float, frame) -> None:
+        self.recorder.push_frame(ts, frame)
+        self.detector.update(frame, ts)
 
     def _build_ui(self) -> None:
         self.columnconfigure(0, weight=5, minsize=520)
@@ -361,8 +392,21 @@ class MotionSandboxApp(tk.Tk):
         self.card = RoundedCardContainer(self, radius=8)
         self.card.grid(row=0, column=1, sticky="nsew", padx=(10, 18), pady=18)
 
-        self.table = HairlineTable(self.card.body)
+        self.table = HairlineTable(self.card.body, on_row_click=self._open_event_video)
         self.table.grid(row=0, column=0, sticky="nsew")
+
+    def _open_event_video(self, short_id: str) -> None:
+        if self._active_popup is not None and self._active_popup.winfo_exists():
+            self._active_popup._on_close()
+
+        clip_path = self.recorder.get_clip_path(short_id)
+        still_recording = self.recorder.is_recording(short_id)
+        self._active_popup = EventVideoPopup(
+            self,
+            short_id=short_id,
+            video_path=clip_path,
+            is_still_recording=still_recording,
+        )
 
     def _tick(self) -> None:
         if not self.winfo_exists():
@@ -410,6 +454,7 @@ class MotionSandboxApp(tk.Tk):
 
     def _on_close(self) -> None:
         self.camera.stop()
+        self.recorder.shutdown()
         self.destroy()
 
 

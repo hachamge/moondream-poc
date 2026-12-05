@@ -8,5 +8,6 @@ __pycache__/
 *.so
 .Python
 snapshots/
+recordings/
 cameras.json
 SnapshotWorkstation-poc/snapshots/
