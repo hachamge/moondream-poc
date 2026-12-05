@@ -291,6 +291,7 @@ class ControlTile(tk.Canvas):
             bg=BG_PRIMARY,
             highlightthickness=0,
             bd=0,
+            cursor="hand2",
         )
         self.key = key
         self.label = label
@@ -483,6 +484,7 @@ class CameraControlConsole(tk.Frame):
             bg=BG_PRIMARY,
             fg=TEXT_PRIMARY,
             padx=6,
+            cursor="hand2",
         )
         gallery_btn.grid(row=0, column=0, sticky="w")
         gallery_btn.bind("<Button-1>", lambda _e: self.open_snapshots_gallery())
@@ -504,6 +506,7 @@ class CameraControlConsole(tk.Frame):
             bg=BG_PRIMARY,
             highlightthickness=0,
             bd=0,
+            cursor="hand2",
         )
         self.timer_btn.grid(row=0, column=2, sticky="e", padx=(0, 4))
         self._draw_timer_clock_icon(self.timer_btn, TEXT_PRIMARY)
@@ -790,7 +793,7 @@ class SnapshotSandboxApp(tk.Tk):
 
         self.console = CameraControlConsole(
             self,
-            title="Camera / 摄像头",
+            title="相机 / IP Camera (Channel 102)",
             on_action=self._on_console_action,
         )
         self.console.pack(fill="both", expand=True, padx=16, pady=16)

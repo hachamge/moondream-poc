@@ -103,7 +103,7 @@ class RoundedCardContainer(tk.Canvas):
 
         tk.Label(
             self.toolbar,
-            text="path1",
+            text="相机 / IP Camera (Channel 101)",
             font=(MONO_FONT, 15, "bold"),
             bg=TOOLBAR_BG,
             fg=TEXT_SOLID_BLACK,
@@ -211,7 +211,7 @@ class HairlineTable(tk.Frame):
             left_pad = 1 if col_idx == 0 else 0
             right_pad = 1 if col_idx < last_col else 0
 
-            cell = tk.Frame(self.grid_box, bg=SURFACE_BG)
+            cell = tk.Frame(self.grid_box, bg=SURFACE_BG, cursor="hand2")
             cell.grid(
                 row=0,
                 column=col_idx,
@@ -286,6 +286,7 @@ class HairlineTable(tk.Frame):
                 pady=12,
                 padx=14,
                 anchor=anchor,
+                cursor="hand2",
             )
             lbl.pack(fill="both", expand=True)
             cells.append(cell)
@@ -342,7 +343,7 @@ class MotionSandboxApp(tk.Tk):
         self.after(40, self._tick)
 
     def _build_ui(self) -> None:
-        self.columnconfigure(0, weight=3, minsize=380)
+        self.columnconfigure(0, weight=5, minsize=520)
         self.columnconfigure(1, weight=6, minsize=680)
         self.rowconfigure(0, weight=1)
 

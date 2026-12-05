@@ -94,7 +94,7 @@ class CanvasPillButton(tk.Canvas):
             bg=PALETTE["bg_top"],
             highlightthickness=0,
             bd=0,
-            cursor="arrow",
+            cursor="hand2",
         )
         self._command = command
         self._colors = (
