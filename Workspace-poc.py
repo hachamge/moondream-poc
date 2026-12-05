@@ -13,7 +13,6 @@ import cv2
 from PIL import Image, ImageTk
 
 from opencv.CameraStreamer import CameraStreamer
-from ui.Selector import CleanDropdown
 from ui.Tokens import (
     PALETTE,
     paint_vertical_gradient,
@@ -36,6 +35,10 @@ _snap_mod = _load_mod(
     "snapshot_poc",
     ROOT_DIR / "SnapshotWorkstation-poc" / "snapshot-poc.py",
 )
+_selector_mod = _load_mod(
+    "selector_poc", ROOT_DIR / "ui" / "SelectorWorker-poc.py"
+)
+CleanDropdown = _selector_mod.CleanDropdown
 
 LlamaChatPanel = _chat_mod.LlamaChatPanel
 CameraControlConsole = _snap_mod.CameraControlConsole
