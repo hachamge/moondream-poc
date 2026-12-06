@@ -30,6 +30,7 @@ def _load_mod(name: str, path: Path):
     spec.loader.exec_module(mod)
     return mod
 
+
 _chat_mod = _load_mod("moondream_poc", ROOT_DIR / "moondream-poc.py")
 _snap_mod = _load_mod(
     "snapshot_poc",
@@ -46,6 +47,7 @@ CameraControlConsole = _snap_mod.CameraControlConsole
 IDLE_POLL_MS = 42
 BUSY_POLL_MS = 100
 TYPING_HOLD_SEC = 0.6
+
 
 def _load_cameras() -> list[dict]:
     path = ROOT_DIR / "cameras.json"
@@ -182,16 +184,19 @@ class VideoStagePanel(tk.Frame):
         self.last_error: Optional[str] = None
         self._current_photo: Optional[ImageTk.PhotoImage] = None
         self._is_streaming = False
+        self._closing = False
         self._pulse_phase = 0
         self._last_rendered_fid = 0
         self._stage_box = (20.0, 8.0, 420.0, 420.0)
         self._ema_render_ms = 0.0
+        self._frame_poll_id: Optional[str] = None
+        self._msg_poll_id: Optional[str] = None
         self.camera = CameraStreamer(self.camera_source, None, self.messages)
 
         self._build_layout(camera_options)
         self.stage.bind("<Configure>", self._on_resize)
-        self.after(IDLE_POLL_MS, self._poll_frames)
-        self.after(100, self._poll_messages)
+        self._frame_poll_id = self.after(IDLE_POLL_MS, self._poll_frames)
+        self._msg_poll_id = self.after(100, self._poll_messages)
 
     def _build_layout(self, camera_options: list[dict]) -> None:
         self.rowconfigure(1, weight=1)
@@ -289,6 +294,7 @@ class VideoStagePanel(tk.Frame):
 
         if self.camera.is_alive():
             self.camera.stop()
+            self._join_camera_thread()
 
         self._is_streaming = False
         self.last_error = None
@@ -308,6 +314,13 @@ class VideoStagePanel(tk.Frame):
 
         if self._on_camera_changed:
             self._on_camera_changed(item)
+
+    def _join_camera_thread(self, timeout: float = 1.5) -> None:
+        worker = getattr(self.camera, "_thread", None) or getattr(
+            self.camera, "thread", None
+        )
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=timeout)
 
     def _on_resize(self, _event: Optional[tk.Event] = None) -> None:
         w = max(240, self.stage.winfo_width())
@@ -340,7 +353,17 @@ class VideoStagePanel(tk.Frame):
         self.camera.stop()
 
     def stop_camera(self) -> None:
+        self._closing = True
+        if self._frame_poll_id is not None:
+            self.after_cancel(self._frame_poll_id)
+            self._frame_poll_id = None
+        if self._msg_poll_id is not None:
+            self.after_cancel(self._msg_poll_id)
+            self._msg_poll_id = None
         self.camera.stop()
+        self._join_camera_thread(timeout=1.5)
+        self.stage.itemconfig(self.video_img_id, image="")
+        self._current_photo = None
 
     def _show_status(self, message: str) -> None:
         self._current_photo = None
@@ -386,7 +409,7 @@ class VideoStagePanel(tk.Frame):
             )
 
     def _poll_frames(self) -> None:
-        if not self.winfo_exists():
+        if self._closing or not self.winfo_exists():
             return
         fid, frame_ts, frame = self.camera.get_latest()
         if frame is not None and fid != self._last_rendered_fid:
@@ -401,10 +424,12 @@ class VideoStagePanel(tk.Frame):
             self.dot_canvas.itemconfig(self.dot_id, fill=dot_color)
 
         busy = self._is_chat_active() if self._is_chat_active else False
-        self.after(BUSY_POLL_MS if busy else IDLE_POLL_MS, self._poll_frames)
+        self._frame_poll_id = self.after(
+            BUSY_POLL_MS if busy else IDLE_POLL_MS, self._poll_frames
+        )
 
     def _poll_messages(self) -> None:
-        if not self.winfo_exists():
+        if self._closing or not self.winfo_exists():
             return
         try:
             while True:
@@ -430,7 +455,8 @@ class VideoStagePanel(tk.Frame):
                         )
         except queue.Empty:
             pass
-        self.after(100, self._poll_messages)
+        self._msg_poll_id = self.after(100, self._poll_messages)
+
 
 class SnapshotConsolePopup(tk.Toplevel):
     def __init__(
@@ -573,7 +599,10 @@ class UnifiedWorkspaceApp(tk.Tk):
         self._stop_motion_worker()
         if self._console_popup and self._console_popup.winfo_exists():
             self._console_popup.destroy()
+            self._console_popup = None
         self.video_panel.stop_camera()
+        self.update_idletasks()
+        self.quit()
         self.destroy()
 
 
