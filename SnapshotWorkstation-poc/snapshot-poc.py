@@ -1,16 +1,18 @@
 """Standalone Tkinter POC for CameraControlConsole with CameraStreamer + Snapshot Gallery."""
-from datetime import datetime, timezone
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
 import math
 import os
 from pathlib import Path
 import platform
 import queue
+import subprocess
 import sys
 import tkinter as tk
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 import cv2
-from PIL import Image, ImageTk
+from PIL import Image, ImageOps, ImageTk
 
 # Allow importing shared modules (e.g., opencv/CameraStreamer.py) from parent sentinel/ folder
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -20,8 +22,8 @@ if str(PROJECT_ROOT) not in sys.path:
 from opencv.CameraStreamer import CameraStreamer
 
 # Swap between webcam (0) or your RTSP sub-stream
-#CAMERA_SOURCE = 0
-CAMERA_SOURCE = "rtsp://admin:123456@192.168.1.8:554/Streaming/Channels/102"
+CAMERA_SOURCE = 0
+# CAMERA_SOURCE = "rtsp://admin:123456@192.168.1.8:554/Streaming/Channels/102"
 
 SNAPSHOT_DIR = str(Path(__file__).resolve().parent / "snapshots")
 
@@ -80,6 +82,7 @@ class SnapshotLightboxWindow(tk.Toplevel):
             fg=TEXT_PRIMARY,
             padx=12,
             pady=4,
+            cursor="hand2",
         )
         close_lbl.pack(side="right", pady=10)
         close_lbl.bind("<Button-1>", lambda _e: self.destroy())
@@ -110,23 +113,29 @@ class SnapshotLightboxWindow(tk.Toplevel):
 
 
 class SnapshotsGalleryPopup(tk.Toplevel):
-    """Streamlined pop-up listing saved snapshots; click any item to open full viewer."""
+    """Date-grouped 3-column square photo grid matching clean dark gallery aesthetics."""
+
+    COLS = 3
+    GUTTER = 2  # Hairline 2px gap between square tiles
 
     def __init__(self, parent: tk.Misc, snapshot_dir: str = SNAPSHOT_DIR) -> None:
         super().__init__(parent)
         self.snapshot_dir = snapshot_dir
         self._thumb_refs: List[ImageTk.PhotoImage] = []
+        self._cached_files: List[Tuple[str, float]] = []
+        self._last_tile_size: int = 0
+        self._resize_after_id: Optional[str] = None
 
         self.title("Snapshots / 截图记录")
-        self.geometry("460x600")
-        self.minsize(380, 460)
+        self.geometry("440x620")
+        self.minsize(360, 460)
         self.configure(bg=BG_PRIMARY)
 
         self.rowconfigure(1, weight=1)
         self.columnconfigure(0, weight=1)
 
-        # Header
-        hdr = tk.Frame(self, bg=BG_PRIMARY, height=50, padx=16)
+        # Minimal top bar
+        hdr = tk.Frame(self, bg=BG_PRIMARY, height=48, padx=14)
         hdr.grid(row=0, column=0, sticky="ew")
         hdr.grid_propagate(False)
 
@@ -136,20 +145,20 @@ class SnapshotsGalleryPopup(tk.Toplevel):
             font=(UI_FONT, 14, "bold"),
             bg=BG_PRIMARY,
             fg=TEXT_PRIMARY,
-        ).pack(side="left", pady=12)
+        ).pack(side="left", pady=11)
 
         self.count_lbl = tk.Label(
             hdr,
             text="",
             font=(MONO_FONT, 11, "bold"),
             bg=BG_PRIMARY,
-            fg=ACCENT_GOLD,
+            fg=TEXT_MUTED,
         )
-        self.count_lbl.pack(side="right", pady=12)
+        self.count_lbl.pack(side="right", pady=11)
 
         tk.Frame(self, bg=HAIRLINE, height=1).grid(row=0, column=0, sticky="sew")
 
-        # Scrollable list body
+        # Scrollable gallery canvas
         body_wrap = tk.Frame(self, bg=BG_PRIMARY)
         body_wrap.grid(row=1, column=0, sticky="nsew")
         body_wrap.rowconfigure(0, weight=1)
@@ -165,15 +174,24 @@ class SnapshotsGalleryPopup(tk.Toplevel):
             "<Configure>",
             lambda _e: self.canvas.configure(scrollregion=self.canvas.bbox("all")),
         )
-        self.canvas.bind(
-            "<Configure>",
-            lambda e: self.canvas.itemconfig(self._win_id, width=e.width),
-        )
+        self.canvas.bind("<Configure>", self._on_canvas_configure)
         self.bind("<MouseWheel>", self._on_mousewheel)
         self.bind("<Escape>", lambda _e: self.destroy())
 
         self.refresh()
         self.focus_set()
+
+    def _on_canvas_configure(self, event: tk.Event) -> None:
+        self.canvas.itemconfig(self._win_id, width=event.width)
+        new_tile_size = self._compute_tile_size(event.width)
+        if new_tile_size != self._last_tile_size and self._cached_files:
+            if self._resize_after_id:
+                self.after_cancel(self._resize_after_id)
+            self._resize_after_id = self.after(90, self._render_groups)
+
+    def _compute_tile_size(self, container_width: int) -> int:
+        usable = max(240, container_width) - (self.GUTTER * (self.COLS - 1))
+        return max(72, usable // self.COLS)
 
     def _on_mousewheel(self, event: tk.Event) -> None:
         if not event.delta:
@@ -181,97 +199,234 @@ class SnapshotsGalleryPopup(tk.Toplevel):
         units = -int(event.delta) if IS_MAC else (-1 if event.delta > 0 else 1)
         self.canvas.yview_scroll(units, "units")
 
+    @staticmethod
+    def _format_date_label(ts: float) -> str:
+        dt = datetime.fromtimestamp(ts).astimezone()
+        today = datetime.now().astimezone().date()
+        d = dt.date()
+        if d == today:
+            return "Today"
+        if d == (today - timedelta(days=1)):
+            return "Yesterday"
+        return f"{d.day} {dt.strftime('%B %Y')}"
+
     def refresh(self) -> None:
+        os.makedirs(self.snapshot_dir, exist_ok=True)
+        entries: List[Tuple[str, float]] = []
+        for fname in os.listdir(self.snapshot_dir):
+            if fname.lower().endswith((".png", ".jpg", ".jpeg")):
+                full_path = os.path.join(self.snapshot_dir, fname)
+                try:
+                    entries.append((full_path, os.path.getmtime(full_path)))
+                except OSError:
+                    continue
+
+        entries.sort(key=lambda item: item[1], reverse=True)
+        self._cached_files = entries
+        self._render_groups()
+
+    def _render_groups(self) -> None:
         for child in self.list_frame.winfo_children():
             child.destroy()
         self._thumb_refs.clear()
 
-        os.makedirs(self.snapshot_dir, exist_ok=True)
-        files = sorted(
-            [
-                os.path.join(self.snapshot_dir, f)
-                for f in os.listdir(self.snapshot_dir)
-                if f.lower().endswith((".png", ".jpg", ".jpeg"))
-            ],
-            key=os.path.getmtime,
-            reverse=True,
-        )
+        total = len(self._cached_files)
+        self.count_lbl.config(text=f"{total} total" if total else "")
 
-        self.count_lbl.config(text=f"{len(files)} saved")
-
-        if not files:
+        if not self._cached_files:
             tk.Label(
                 self.list_frame,
                 text="No screenshots saved yet.\nClick Screenshot on the console to capture one.",
                 font=(UI_FONT, 12, "bold"),
                 bg=BG_PRIMARY,
                 fg=TEXT_MUTED,
-                pady=60,
+                pady=72,
                 justify="center",
             ).pack(fill="x")
             return
 
-        for path in files:
-            self._add_row(path)
+        cw = self.canvas.winfo_width()
+        if cw <= 1:
+            cw = 440
+        tile_size = self._compute_tile_size(cw)
+        self._last_tile_size = tile_size
 
-    def _add_row(self, path: str) -> None:
-        row = tk.Frame(self.list_frame, bg=BG_PRIMARY, padx=16, pady=10)
-        row.pack(fill="x")
+        # Group snapshots by date label while preserving newest-first order
+        grouped: Dict[str, List[str]] = defaultdict(list)
+        group_order: List[str] = []
+        for path, mtime in self._cached_files:
+            label = self._format_date_label(mtime)
+            if label not in grouped:
+                group_order.append(label)
+            grouped[label].append(path)
 
-        try:
-            pil_img = Image.open(path).convert("RGB")
-            w_px, h_px = pil_img.size
-            thumb = pil_img.resize((112, 63), Image.Resampling.BILINEAR)
-            photo = ImageTk.PhotoImage(thumb)
-            self._thumb_refs.append(photo)
-        except Exception:
-            return
+        for g_idx, date_label in enumerate(group_order):
+            paths = grouped[date_label]
+            self._build_date_section(
+                date_label=date_label,
+                paths=paths,
+                tile_size=tile_size,
+                top_pad=10 if g_idx == 0 else 18,
+            )
 
-        thumb_lbl = tk.Label(row, image=photo, bg=BG_ELEVATED, bd=0)
-        thumb_lbl.pack(side="left")
+    def _build_date_section(
+        self,
+        date_label: str,
+        paths: List[str],
+        tile_size: int,
+        top_pad: int,
+    ) -> None:
+        # Section header: "Today · 3 photos" on left, "•••" on right
+        sec_hdr = tk.Frame(self.list_frame, bg=BG_PRIMARY, padx=10)
+        sec_hdr.pack(fill="x", pady=(top_pad, 8))
 
-        meta = tk.Frame(row, bg=BG_PRIMARY, padx=14)
-        meta.pack(side="left", fill="both", expand=True)
-
-        name_lbl = tk.Label(
-            meta,
-            text=os.path.basename(path),
-            font=(MONO_FONT, 11, "bold"),
-            bg=BG_PRIMARY,
-            fg=TEXT_PRIMARY,
-            anchor="w",
-        )
-        name_lbl.pack(fill="x", pady=(4, 2))
-
-        sub_lbl = tk.Label(
-            meta,
-            text=f"{w_px}×{h_px}  ·  Click to open full view",
-            font=(UI_FONT, 11, "bold"),
+        tk.Label(
+            sec_hdr,
+            text=f"{date_label}  ·  ",
+            font=(UI_FONT, 12, "bold"),
             bg=BG_PRIMARY,
             fg=TEXT_MUTED,
-            anchor="w",
+        ).pack(side="left")
+
+        count_word = "1 photo" if len(paths) == 1 else f"{len(paths)} photos"
+        tk.Label(
+            sec_hdr,
+            text=count_word,
+            font=(UI_FONT, 12, "bold"),
+            bg=BG_PRIMARY,
+            fg=TEXT_PRIMARY,
+        ).pack(side="left")
+
+        more_btn = tk.Label(
+            sec_hdr,
+            text="•••",
+            font=(UI_FONT, 11, "bold"),
+            bg=BG_PRIMARY,
+            fg=TEXT_PRIMARY,
+            padx=6,
+            cursor="hand2",
         )
-        sub_lbl.pack(fill="x")
+        more_btn.pack(side="right")
+        more_btn.bind(
+            "<Enter>",
+            lambda _e, b=more_btn: b.configure(fg=ACCENT_GOLD),
+        )
+        more_btn.bind(
+            "<Leave>",
+            lambda _e, b=more_btn: b.configure(fg=TEXT_PRIMARY),
+        )
+        more_btn.bind(
+            "<Button-1>",
+            lambda e, p=paths, lbl=date_label: self._show_section_menu(e, lbl, p),
+        )
 
-        tk.Frame(self.list_frame, bg=HAIRLINE, height=1).pack(fill="x", padx=16)
+        # Edge-to-edge 3-column square grid with 2px gutters
+        grid_wrap = tk.Frame(self.list_frame, bg=BG_PRIMARY)
+        grid_wrap.pack(fill="x")
+        for c in range(self.COLS):
+            grid_wrap.columnconfigure(c, weight=1, uniform="snap_cols")
 
-        widgets = (row, thumb_lbl, meta, name_lbl, sub_lbl)
+        for idx, path in enumerate(paths):
+            r, c = divmod(idx, self.COLS)
+            pad_r = self.GUTTER if c < (self.COLS - 1) else 0
+            pad_b = self.GUTTER
 
-        def on_enter(_e) -> None:
-            for w in (row, meta, name_lbl, sub_lbl):
-                w.configure(bg=TILE_HOVER)
+            cell = tk.Canvas(
+                grid_wrap,
+                width=tile_size,
+                height=tile_size,
+                bg=BG_ELEVATED,
+                highlightthickness=0,
+                bd=0,
+                cursor="hand2",
+            )
+            cell.grid(row=r, column=c, sticky="nsew", padx=(0, pad_r), pady=(0, pad_b))
 
-        def on_leave(_e) -> None:
-            for w in (row, meta, name_lbl, sub_lbl):
-                w.configure(bg=BG_PRIMARY)
+            try:
+                with Image.open(path) as raw_img:
+                    rgb = raw_img.convert("RGB")
+                    square = ImageOps.fit(
+                        rgb,
+                        (tile_size, tile_size),
+                        method=Image.Resampling.BILINEAR,
+                    )
+                photo = ImageTk.PhotoImage(square)
+                self._thumb_refs.append(photo)
+                cell.create_image(0, 0, image=photo, anchor="nw")
+            except Exception:
+                cell.create_text(
+                    tile_size // 2,
+                    tile_size // 2,
+                    text="ERR",
+                    fill=TEXT_MUTED,
+                    font=(MONO_FONT, 10, "bold"),
+                )
 
-        def on_open(_e) -> None:
-            SnapshotLightboxWindow(self, path)
+            # Subtle gold hover border overlay
+            hover_rect = cell.create_rectangle(
+                1,
+                1,
+                tile_size - 1,
+                tile_size - 1,
+                outline="",
+                width=2,
+            )
 
-        for w in widgets:
-            w.bind("<Enter>", on_enter)
-            w.bind("<Leave>", on_leave)
-            w.bind("<Button-1>", on_open)
+            cell.bind(
+                "<Enter>",
+                lambda _e, cv=cell, hr=hover_rect: cv.itemconfig(hr, outline=ACCENT_GOLD),
+            )
+            cell.bind(
+                "<Leave>",
+                lambda _e, cv=cell, hr=hover_rect: cv.itemconfig(hr, outline=""),
+            )
+            cell.bind(
+                "<Button-1>",
+                lambda _e, p=path: SnapshotLightboxWindow(self, p),
+            )
+
+    def _show_section_menu(
+        self,
+        event: tk.Event,
+        date_label: str,
+        paths: List[str],
+    ) -> None:
+        menu = tk.Menu(
+            self,
+            tearoff=0,
+            bg=BG_ELEVATED,
+            fg=TEXT_PRIMARY,
+            activebackground=TILE_HOVER,
+            activeforeground=ACCENT_GOLD,
+            bd=0,
+        )
+        menu.add_command(
+            label="Reveal in Finder / Open Folder",
+            command=self._open_snapshot_folder,
+        )
+        menu.add_separator()
+        menu.add_command(
+            label=f"Delete {len(paths)} from {date_label}",
+            command=lambda: self._delete_paths(paths),
+        )
+        menu.tk_popup(event.x_root, event.y_root)
+
+    def _open_snapshot_folder(self) -> None:
+        os.makedirs(self.snapshot_dir, exist_ok=True)
+        if IS_MAC:
+            subprocess.Popen(["open", self.snapshot_dir])
+        elif platform.system() == "Windows":
+            os.startfile(self.snapshot_dir)  # type: ignore[attr-defined]
+        else:
+            subprocess.Popen(["xdg-open", self.snapshot_dir])
+
+    def _delete_paths(self, paths: List[str]) -> None:
+        for p in paths:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+        self.refresh()
 
 
 class ControlTile(tk.Canvas):
@@ -456,6 +611,7 @@ class CameraControlConsole(tk.Frame):
 
         self._active_tab = "live"
         self._photo: Optional[ImageTk.PhotoImage] = None
+        self._photo_size: Tuple[int, int] = (0, 0)
         self._latest_frame = None
         self._toast_after_id: Optional[str] = None
         self._gallery_win: Optional[SnapshotsGalleryPopup] = None
@@ -556,7 +712,7 @@ class CameraControlConsole(tk.Frame):
         )
 
     def open_snapshots_gallery(self) -> None:
-        """Open (or focus & refresh) the streamlined Snapshots Gallery pop-up."""
+        """Open (or focus & refresh) the date-grouped Snapshots Gallery pop-up."""
         if self.on_open_gallery:
             self.on_open_gallery()
 
@@ -772,8 +928,15 @@ class CameraControlConsole(tk.Frame):
 
         resized = cv2.resize(bgr_frame, (cw, ch), interpolation=cv2.INTER_LINEAR)
         rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
-        self._photo = ImageTk.PhotoImage(Image.fromarray(rgb))
-        self.video_canvas.itemconfig(self.img_id, image=self._photo)
+        pil_img = Image.fromarray(rgb)
+
+        if self._photo is None or self._photo_size != (cw, ch):
+            self._photo = ImageTk.PhotoImage(pil_img)
+            self._photo_size = (cw, ch)
+            self.video_canvas.itemconfig(self.img_id, image=self._photo)
+        else:
+            self._photo.paste(pil_img)
+
         self.video_canvas.itemconfig(self.placeholder_id, text="")
 
 
@@ -800,7 +963,7 @@ class SnapshotSandboxApp(tk.Tk):
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.camera.start()
-        self.after(33, self._tick)
+        self.after(80, self._tick)
 
     def _on_console_action(self, action: str, state: bool) -> None:
         print(f"[Console] {action} -> {state}")
@@ -822,10 +985,11 @@ class SnapshotSandboxApp(tk.Tk):
             self._last_fid = fid
             self.console.update_frame(frame)
 
-        self.after(33, self._tick)
+        self.after(80, self._tick)
 
     def _on_close(self) -> None:
         self.camera.stop()
+        self.camera.join()
         self.destroy()
 
 
