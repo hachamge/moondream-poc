@@ -21,8 +21,8 @@ from opencv.MotionDetector import MotionDetector
 from Record_Bitrate import EventVideoPopup, MotionClipRecorder
 
 # Swap between webcam (0) or your RTSP sub-stream
-# CAMERA_SOURCE = 0
-CAMERA_SOURCE = "rtsp://admin:123456@192.168.1.8:554/Streaming/Channels/102"
+CAMERA_SOURCE = 0
+#CAMERA_SOURCE = "rtsp://admin:123456@192.168.1.8:554/Streaming/Channels/102"
 RECORDINGS_DIR = Path(__file__).resolve().parent / "recordings"
 
 CARD_BORDER = "#D0D7DE"
