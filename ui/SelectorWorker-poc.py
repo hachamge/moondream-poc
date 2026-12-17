@@ -17,6 +17,7 @@ class CleanDropdown(tk.Canvas):
             bg="#FFFFFF",
             highlightthickness=0,
             bd=0,
+            cursor="hand2",
             **kw,
         )
         self.on_change = on_change

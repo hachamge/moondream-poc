@@ -38,6 +38,8 @@ COMPOSER_MAX_WIDTH = 760
 COMPOSER_HEIGHT = 48
 MESSAGE_GAP = 22
 MAX_CONTEXT_MESSAGES = 6
+SPINNER_INTERVAL_MS = 28  # ~35 FPS smooth rotation
+SPINNER_STEP_DEG = 16     # degrees rotated per frame
 
 
 def _hex_to_rgb(hex_color: str) -> Tuple[int, int, int]:
@@ -161,6 +163,8 @@ class CanvasMessage:
         self.icon_id: Optional[int] = None
         self.signoff_id: Optional[int] = None
         self.slot_win_id: Optional[int] = None
+        self.spinner_ids: List[int] = []
+        self._spinner_angle = 0.0
 
         # Modular container inside assistant card for future surveillance widgets
         self.module_slot: Optional[tk.Frame] = None
@@ -211,6 +215,35 @@ class CanvasMessage:
                     anchor="se",
                     tags=self.tag,
                 )
+                # Minimalist 2-segment fading arc spinner (modern AI-app loader)
+                self.spinner_ids = [
+                    self.canvas.create_arc(
+                        0,
+                        0,
+                        18,
+                        18,
+                        start=0,
+                        extent=220,
+                        style="arc",
+                        outline=PALETTE["text_muted"],
+                        width=2.2,
+                        state="hidden",
+                        tags=self.tag,
+                    ),
+                    self.canvas.create_arc(
+                        0,
+                        0,
+                        18,
+                        18,
+                        start=200,
+                        extent=110,
+                        style="arc",
+                        outline=PALETTE["brand_orange"],
+                        width=2.2,
+                        state="hidden",
+                        tags=self.tag,
+                    ),
+                ]
 
             if self.module_slot is not None:
                 self.slot_win_id = self.canvas.create_window(
@@ -218,6 +251,32 @@ class CanvasMessage:
                 )
 
         return self.refresh_geometry(local_bg)
+
+    def set_spinner(self, visible: bool, angle: float = 0.0) -> None:
+        """Show/hide and rotate the minimalist arc spinner inside the card."""
+        if not self.spinner_ids:
+            return
+        if not visible:
+            for sid in self.spinner_ids:
+                self.canvas.itemconfig(sid, state="hidden")
+            return
+
+        card_x = self.x_left + ICON_SIZE + 12
+        sx, sy, size = card_x + 22, self.y_top + 18, 18
+        self._spinner_angle = angle % 360.0
+
+        self.canvas.coords(self.spinner_ids[0], sx, sy, sx + size, sy + size)
+        self.canvas.coords(self.spinner_ids[1], sx, sy, sx + size, sy + size)
+        self.canvas.itemconfig(
+            self.spinner_ids[0], start=self._spinner_angle, state="normal"
+        )
+        self.canvas.itemconfig(
+            self.spinner_ids[1],
+            start=(self._spinner_angle + 190) % 360.0,
+            state="normal",
+        )
+        for sid in self.spinner_ids:
+            self.canvas.tag_raise(sid)
 
     def sync_icon_bg(self, local_bg: str) -> None:
         """Keep the 32px emblem seamlessly blended with the gradient behind it."""
@@ -344,6 +403,9 @@ class LlamaChatPanel(tk.Frame):
         self._messages: List[CanvasMessage] = []
         self._active_reply: Optional[CanvasMessage] = None
         self._is_busy = False
+        self._awaiting_first_token = False
+        self._typing_step = 0
+        self._typing_job: Optional[str] = None
         self._has_placeholder = True
         self._pointer_inside = False
         self._last_composer_geom: Optional[Tuple[int, int, int]] = None
@@ -699,9 +761,44 @@ class LlamaChatPanel(tk.Frame):
         self._submit()
         return "break"
 
+    def _start_typing_animation(self) -> None:
+        """Start the smooth rotating arc spinner while awaiting the first token."""
+        self._stop_typing_animation()
+        self._awaiting_first_token = True
+        self._typing_step = 0
+        self._tick_spinner()
+
+    def _stop_typing_animation(self) -> None:
+        """Hide the spinner and cancel any scheduled animation frame."""
+        self._awaiting_first_token = False
+        if self._active_reply is not None:
+            self._active_reply.set_spinner(False)
+        if self._typing_job is not None:
+            try:
+                self.after_cancel(self._typing_job)
+            except tk.TclError:
+                pass
+            self._typing_job = None
+
+    def _tick_spinner(self) -> None:
+        """Advance the rotating arc spinner frame."""
+        if (
+            not self._awaiting_first_token
+            or self._active_reply is None
+            or not self.winfo_exists()
+        ):
+            self._typing_job = None
+            return
+
+        angle = (self._typing_step * SPINNER_STEP_DEG) % 360
+        self._active_reply.set_spinner(True, angle=angle)
+        self._typing_step += 1
+        self._typing_job = self.after(SPINNER_INTERVAL_MS, self._tick_spinner)
+
     def clear_chat(self) -> None:
         if self._is_busy:
             return
+        self._stop_typing_animation()
         self.history = [m for m in self.history if m["role"] == "system"]
         for msg in self._messages:
             self.viewport.delete(msg.tag)
@@ -734,6 +831,7 @@ class LlamaChatPanel(tk.Frame):
         self._active_reply = self._add_message("assistant", "")
         self._is_busy = True
         self.status_lbl.config(text="Generating...")
+        self._start_typing_animation()
 
         threading.Thread(
             target=self._stream_worker,
@@ -769,15 +867,22 @@ class LlamaChatPanel(tk.Frame):
             pass
 
         if chunk_buffer and self._active_reply is not None:
+            if self._awaiting_first_token:
+                self._stop_typing_animation()
+                self._active_reply.text = ""
             self._active_reply.text += "".join(chunk_buffer)
             self._update_streaming_layout()
 
         if error_msg is not None and self._active_reply is not None:
+            if self._awaiting_first_token:
+                self._stop_typing_animation()
+                self._active_reply.text = ""
             self._active_reply.text += f"\n[Connection Error: {error_msg}]"
             self._update_streaming_layout()
             finished = True
 
         if finished:
+            self._stop_typing_animation()
             self._pin_composer(sync_icons=True)
             full_reply = self._active_reply.text if self._active_reply else ""
             if full_reply and error_msg is None:
