@@ -1,11 +1,12 @@
 """Standalone Tkinter POC for CameraControlConsole with CameraStreamer + Snapshot Gallery."""
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 import math
 import os
 from pathlib import Path
 import platform
 import queue
+import secrets
 import subprocess
 import sys
 import tkinter as tk
@@ -898,9 +899,13 @@ class CameraControlConsole(tk.Frame):
             self.show_toast("NO FRAME")
             return
         os.makedirs(SNAPSHOT_DIR, exist_ok=True)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")[:-3]
-        path = os.path.join(SNAPSHOT_DIR, f"camera_{stamp}.png")
-        cv2.imwrite(path, self._latest_frame)
+        token = secrets.token_hex(3)  # 6 lowercase hex chars, e.g. "4cf667"
+        path = os.path.join(SNAPSHOT_DIR, f"image_{token}.jpg")
+        while os.path.exists(path):
+            token = secrets.token_hex(3)
+            path = os.path.join(SNAPSHOT_DIR, f"image_{token}.jpg")
+
+        cv2.imwrite(path, self._latest_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
         self.show_toast(f"SAVED {os.path.basename(path)}")
         self.history_list_lbl.config(text=f"Latest snapshot:\n{path}")
 
@@ -909,26 +914,37 @@ class CameraControlConsole(tk.Frame):
 
     def show_toast(self, message: str, duration_ms: int = 1800) -> None:
         self.video_canvas.itemconfig(self.toast_id, text=message)
-        if self._toast_after_id:
-            self.after_cancel(self._toast_after_id)
+        if self._toast_after_id is not None:
+            try:
+                self.after_cancel(self._toast_after_id)
+            except tk.TclError:
+                pass
         self._toast_after_id = self.after(
             duration_ms,
             lambda: self.video_canvas.itemconfig(self.toast_id, text=""),
         )
 
-    def _emit(self, action: str, state: bool) -> None:
-        if self.on_action:
-            self.on_action(action, state)
+    def update_frame(self, frame) -> None:
+        """Render the latest BGR frame into the compact preview viewport."""
+        self._latest_frame = frame
+        cw = self.video_canvas.winfo_width()
+        ch = self.video_canvas.winfo_height()
+        if cw <= 1 or ch <= 1:
+            return
 
-    def update_frame(self, bgr_frame) -> None:
-        """Render the latest BGR frame from CameraStreamer into the 16:9 viewport."""
-        self._latest_frame = bgr_frame
-        cw = max(160, self.video_canvas.winfo_width())
-        ch = max(90, self.video_canvas.winfo_height())
+        fh, fw = frame.shape[:2]
+        if fw / float(fh) > cw / float(ch):
+            crop_w = max(1, int(round(fh * (cw / float(ch)))))
+            offset = (fw - crop_w) // 2
+            src = frame[:, offset : offset + crop_w]
+        else:
+            crop_h = max(1, int(round(fw / (cw / float(ch)))))
+            offset = (fh - crop_h) // 2
+            src = frame[offset : offset + crop_h, :]
 
-        resized = cv2.resize(bgr_frame, (cw, ch), interpolation=cv2.INTER_LINEAR)
-        rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
-        pil_img = Image.fromarray(rgb)
+        rgb = cv2.cvtColor(src, cv2.COLOR_BGR2RGB)
+        resized = cv2.resize(rgb, (cw, ch), interpolation=cv2.INTER_LINEAR)
+        pil_img = Image.fromarray(resized)
 
         if self._photo is None or self._photo_size != (cw, ch):
             self._photo = ImageTk.PhotoImage(pil_img)
@@ -937,62 +953,51 @@ class CameraControlConsole(tk.Frame):
         else:
             self._photo.paste(pil_img)
 
-        self.video_canvas.itemconfig(self.placeholder_id, text="")
+        self.video_canvas.itemconfig(self.placeholder_id, state="hidden")
+        self.video_canvas.tag_raise(self.toast_id)
 
-
-class SnapshotSandboxApp(tk.Tk):
-    """Standalone POC host verifying CameraControlConsole with live CameraStreamer."""
-
-    def __init__(self, camera_source=CAMERA_SOURCE) -> None:
-        super().__init__()
-        self.title("Snapshot & Camera Control POC")
-        self.geometry("440x740")
-        self.minsize(400, 680)
-        self.configure(bg="#09090B")
-
-        self.cam_messages: "queue.Queue" = queue.Queue()
-        self.camera = CameraStreamer(camera_source, None, self.cam_messages)
-        self._last_fid = 0
-
-        self.console = CameraControlConsole(
-            self,
-            title="相机 / IP Camera (Channel 102)",
-            on_action=self._on_console_action,
-        )
-        self.console.pack(fill="both", expand=True, padx=16, pady=16)
-
-        self.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.camera.start()
-        self.after(80, self._tick)
-
-    def _on_console_action(self, action: str, state: bool) -> None:
-        print(f"[Console] {action} -> {state}")
-
-    def _tick(self) -> None:
-        if not self.winfo_exists():
-            return
-
-        try:
-            while True:
-                kind, msg = self.cam_messages.get_nowait()
-                if kind == "error":
-                    self.console.show_toast(f"CAM: {msg}", duration_ms=3000)
-        except queue.Empty:
-            pass
-
-        fid, _ts, frame = self.camera.get_latest()
-        if frame is not None and fid != self._last_fid:
-            self._last_fid = fid
-            self.console.update_frame(frame)
-
-        self.after(80, self._tick)
-
-    def _on_close(self) -> None:
-        self.camera.stop()
-        self.camera.join()
-        self.destroy()
+    def _emit(self, action: str, state: bool) -> None:
+        if self.on_action:
+            self.on_action(action, state)
 
 
 if __name__ == "__main__":
-    app = SnapshotSandboxApp()
-    app.mainloop()
+    root = tk.Tk()
+    root.title("CameraControlConsole — Standalone POC")
+    root.geometry("432x720")
+    root.minsize(400, 660)
+    root.configure(bg="#09090B")
+
+    console = CameraControlConsole(root)
+    console.pack(fill="both", expand=True, padx=14, pady=14)
+
+    msg_queue: "queue.Queue" = queue.Queue()
+    streamer = CameraStreamer(CAMERA_SOURCE, None, msg_queue)
+    last_fid = 0
+
+    def _poll() -> None:
+        global last_fid
+        fid, _ts, frame = streamer.get_latest()
+        if frame is not None and fid != last_fid:
+            last_fid = fid
+            console.update_frame(frame)
+        try:
+            while True:
+                kind, msg = msg_queue.get_nowait()
+                if kind == "error":
+                    console.show_toast(msg)
+        except queue.Empty:
+            pass
+        if root.winfo_exists():
+            root.after(100, _poll)
+
+    def _on_close() -> None:
+        streamer.stop()
+        streamer.join(timeout=1.5)
+        root.quit()
+        root.destroy()
+
+    root.protocol("WM_DELETE_WINDOW", _on_close)
+    streamer.start()
+    root.after(100, _poll)
+    root.mainloop()
